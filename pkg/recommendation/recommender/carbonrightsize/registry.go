@@ -1,6 +1,8 @@
 package carbonrightsize
 
 import (
+	"strings"
+
 	analysisv1alph1 "github.com/gocrane/api/analysis/v1alpha1"
 	"github.com/gocrane/crane/pkg/recommendation/config"
 	"github.com/gocrane/crane/pkg/recommendation/recommender"
@@ -13,9 +15,16 @@ var _ recommender.Recommender = &CarbonRightSizingRecommender{}
 type CarbonRightSizingRecommender struct {
 	base.BaseRecommender
 	energyEfficiencyTarget float64
+	energyIntensityTarget  float64
 	observationDays        int64
 	cpuPercentile          float64
 	memoryPercentile       float64
+
+	minCPUMillicores int64
+	minMemoryBytes   int64
+
+	protectedLabel      string
+	protectedNamespaces []string
 }
 
 func init() {
@@ -30,6 +39,11 @@ func NewCarbonRightSizingRecommender(rec apis.Recommender, recommendationRule an
 	rec = config.MergeRecommenderConfigFromRule(rec, recommendationRule)
 
 	energyEfficiencyTarget, err := rec.GetConfigFloat("energy-efficiency-target", 0.7)
+	if err != nil {
+		return nil, err
+	}
+
+	energyIntensityTarget, err := rec.GetConfigFloat("energy-intensity-target", 10.0)
 	if err != nil {
 		return nil, err
 	}
@@ -49,11 +63,37 @@ func NewCarbonRightSizingRecommender(rec apis.Recommender, recommendationRule an
 		return nil, err
 	}
 
+	minCPU, err := rec.GetConfigInt("min-cpu-millicores", 10)
+	if err != nil {
+		return nil, err
+	}
+
+	minMem, err := rec.GetConfigInt("min-memory-mib", 16)
+	if err != nil {
+		return nil, err
+	}
+
+	protectedLabel := rec.GetConfigString("protected-label", "carbon.crane.io/protected")
+
+	var protectedNamespaces []string
+	if raw := rec.GetConfigString("protected-namespaces", "kube-system"); raw != "" {
+		for _, ns := range strings.Split(raw, ",") {
+			if trimmed := strings.TrimSpace(ns); trimmed != "" {
+				protectedNamespaces = append(protectedNamespaces, trimmed)
+			}
+		}
+	}
+
 	return &CarbonRightSizingRecommender{
 		BaseRecommender:        *base.NewBaseRecommender(rec),
 		energyEfficiencyTarget: energyEfficiencyTarget,
+		energyIntensityTarget:  energyIntensityTarget,
 		observationDays:        observationDays,
 		cpuPercentile:          cpuPercentile,
 		memoryPercentile:       memoryPercentile,
+		minCPUMillicores:       minCPU,
+		minMemoryBytes:         minMem * 1024 * 1024,
+		protectedLabel:         protectedLabel,
+		protectedNamespaces:    protectedNamespaces,
 	}, nil
 }

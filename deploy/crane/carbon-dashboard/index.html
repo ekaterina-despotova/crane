@@ -65,6 +65,9 @@
         .status-msg { margin-top: 10px; padding: 8px; border-radius: 6px; font-size: 13px; }
         .status-success { background: #e8f5e9; color: #27ae60; }
         .status-error { background: #fde8e8; color: #e74c3c; }
+        .spinner { display: inline-block; width: 12px; height: 12px; border: 2px solid #cfe0f5; border-top-color: #1a5fb4; border-radius: 50%; animation: spin 0.8s linear infinite; vertical-align: middle; }
+        .badge-progress { background: #eef6ff; color: #1a5fb4; }
+        @keyframes spin { to { transform: rotate(360deg); } }
     </style>
 </head>
 <body>
@@ -87,12 +90,8 @@
                 </div>
                 <div style="display:grid;gap:16px;margin-bottom:20px;">
                     <div style="background:#fff;border-radius:12px;padding:4px;box-shadow:0 2px 8px rgba(0,0,0,0.08);overflow:hidden;">
-                        <iframe src="/grafana/d-solo/kepler-carbon/kepler-carbon-emissions?orgId=1&panelId=1&theme=light&from=now-1h&to=now&refresh=30s" 
-                            style="width:100%;height:300px;border:none;border-radius:8px;"></iframe>
-                    </div>
-                    <div style="background:#fff;border-radius:12px;padding:4px;box-shadow:0 2px 8px rgba(0,0,0,0.08);overflow:hidden;">
-                        <iframe src="/grafana/d-solo/kepler-carbon/kepler-carbon-emissions?orgId=1&panelId=5&theme=light&from=now-1h&to=now&refresh=30s" 
-                            style="width:100%;height:300px;border:none;border-radius:8px;"></iframe>
+                        <iframe src="/grafana/d-solo/kepler-carbon/kepler-carbon-emissions?orgId=1&panelId=6&theme=light&from=now-1h&to=now&refresh=30s" 
+                            style="width:100%;height:320px;border:none;border-radius:8px;"></iframe>
                     </div>
                     <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;">
                         <div style="background:#fff;border-radius:12px;padding:4px;box-shadow:0 2px 8px rgba(0,0,0,0.08);overflow:hidden;">
@@ -131,7 +130,8 @@
                             <select id="filter-type" onchange="filterRecommendations()">
                                 <option value="all">All Types</option>
                                 <option value="CarbonIdleResource">Idle Resource</option>
-                                <option value="CarbonRightSizing">Right Sizing</option>
+                                <option value="CarbonRightSizing">Right Sizing (Vertical)</option>
+                                <option value="CarbonHorizontalScaling">Horizontal Scaling</option>
                                 <option value="CarbonTemporalShifting">Temporal Shifting</option>
                                 <option value="CarbonSpatialShifting">Spatial Shifting</option>
                             </select>
@@ -144,6 +144,7 @@
                             <select id="filter-ns" onchange="filterRecommendations()">
                                 <option value="all">All Namespaces</option>
                             </select>
+                            <button class="btn-apply" style="background:#1a2332;" onclick="loadRecommendations()" title="Reload recommendations from the cluster">↻ Refresh</button>
                         </div>
                     </div>
                     <table>
@@ -175,6 +176,74 @@
     let allRecommendations = [];
     let currentApplyRec = null;
     let appliedSet = new Set(JSON.parse(localStorage.getItem('appliedRecs') || '[]'));
+    let drainingNodes = {};
+
+    const DRAIN_PHASE_LABEL = {
+        cordoning: 'Cordoning node…',
+        draining:  'Draining pods…',
+        deleting:  'Deleting VM on Azure…',
+        completed: 'Node powered off',
+        failed:    'Failed',
+        unknown:   'Working…',
+    };
+
+    async function pollDrainStatus(nodeName, recName) {
+        const statusEl = document.getElementById('modal-status');
+        let tries = 0;
+        const maxTries = 90;
+
+        const tick = async () => {
+            tries++;
+            let phase = 'unknown', msg = '', job = {};
+            try {
+                const resp = await fetch(`${CRANED_URL}/recommendation/drain-node/status/${nodeName}`);
+                const data = await resp.json();
+                job = data.data || {};
+                phase = job.phase || 'unknown';
+                msg = job.message || '';
+            } catch (e) {
+                msg = 'status check failed: ' + e.message;
+            }
+
+            if (statusEl && currentApplyRec && currentApplyRec.metadata.name === recName) {
+                const label = DRAIN_PHASE_LABEL[phase] || 'Working…';
+                if (phase === 'completed') {
+                    statusEl.innerHTML =
+                        `<div class="status-msg status-success"><strong>✅ ${label}</strong><br>${msg}</div>`;
+                } else if (phase === 'failed') {
+                    statusEl.innerHTML =
+                        `<div class="status-msg status-error"><strong>⛔ ${msg}</strong><br>The node stays cordoned (safe, reversible). Resolve and retry.</div>`;
+                } else {
+                    statusEl.innerHTML =
+                        `<div class="status-msg" style="background:#eef6ff;color:#1a5fb4;"><span class="spinner"></span> <strong>${label}</strong><br><span style="color:#666;">${msg}</span></div>`;
+                }
+            }
+
+            if (phase === 'completed') {
+                delete drainingNodes[recName];
+                appliedSet.add(recName);
+                localStorage.setItem('appliedRecs', JSON.stringify([...appliedSet]));
+                loadRecommendations();
+                return;
+            }
+            if (phase === 'failed') {
+                delete drainingNodes[recName];
+                loadRecommendations();
+                const btn = document.getElementById('btn-do-apply');
+                if (btn && currentApplyRec && currentApplyRec.metadata.name === recName) {
+                    btn.style.display = ''; btn.textContent = 'Retry'; btn.disabled = false;
+                }
+                return;
+            }
+            if (tries >= maxTries) {
+                delete drainingNodes[recName];
+                loadRecommendations();
+                return;
+            }
+            setTimeout(tick, 4000);
+        };
+        tick();
+    }
 
     function showPage(page) {
         document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
@@ -183,6 +252,21 @@
         event.currentTarget.classList.add('active');
         if (page === 'emissions') loadEmissions();
         if (page === 'recommendations') loadRecommendations();
+    }
+
+    const ZONE_NAMES = {
+        SE: 'Sweden Central',
+        BG: 'Bulgaria',
+        NO: 'Norway', FI: 'Finland', DK: 'Denmark',
+        DE: 'Germany', PL: 'Poland', FR: 'France', GB: 'Great Britain',
+    };
+
+
+    const RAW_ZONE = '__DEPLOY_ZONE__';
+    const DEPLOY_ZONE = (RAW_ZONE && RAW_ZONE.indexOf('__') === -1) ? RAW_ZONE : 'SE';
+
+    function detectRegion() {
+        return ZONE_NAMES[DEPLOY_ZONE] || DEPLOY_ZONE;
     }
 
     async function loadEmissions() {
@@ -201,14 +285,16 @@
             let totalJoules = 0;
             let rows = '';
             const podMap = {};
+            const nsSet = new Set();
 
             results.forEach(r => {
                 const pod = r.metric.pod_name || 'unknown';
                 const ns = r.metric.container_namespace || 'unknown';
-                const source = r.metric.source || 'unknown';
+                const source = r.metric.source || 'RAPL (sysfs)';
                 const values = r.values || [];
                 const lastVal = values.length > 0 ? parseFloat(values[values.length-1][1]) : 0;
-                
+
+                nsSet.add(ns);
                 const key = `${ns}/${pod}`;
                 if (!podMap[key]) podMap[key] = { pod, ns, source, joules: 0 };
                 podMap[key].joules += lastVal;
@@ -219,12 +305,13 @@
                 rows += `<tr><td>${p.pod}</td><td>${p.ns}</td><td>${p.joules.toFixed(2)} J</td><td>${p.source}</td></tr>`;
             });
 
-            const podCount = Object.keys(podMap).length;
+            const region = detectRegion();
+
             document.getElementById('emission-cards').innerHTML = `
-                <div class="card"><div class="card-label">Pods Monitored</div><div class="card-value">${podCount}</div></div>
+                <div class="card"><div class="card-label">Namespaces Monitored</div><div class="card-value">${nsSet.size}</div></div>
                 <div class="card"><div class="card-label">Total Energy (cumulative)</div><div class="card-value green">${(totalJoules/1000).toFixed(1)} kJ</div></div>
-                <div class="card"><div class="card-label">Data Source</div><div class="card-value">Kepler eBPF</div></div>
-                <div class="card"><div class="card-label">Region</div><div class="card-value">Sweden Central</div></div>
+                <div class="card"><div class="card-label">Data Source</div><div class="card-value" style="font-size:20px;">Kepler</div></div>
+                <div class="card"><div class="card-label">Region</div><div class="card-value" style="font-size:20px;">${region}</div></div>
             `;
             document.getElementById('energy-table-body').innerHTML = rows || '<tr><td colspan="4">No data yet — Kepler needs a few minutes to collect</td></tr>';
 
@@ -242,18 +329,21 @@
             allRecommendations = items.filter(r => 
                 r.spec.type === 'CarbonIdleResource' || 
                 r.spec.type === 'CarbonRightSizing' || 
+                r.spec.type === 'CarbonHorizontalScaling' ||
                 r.spec.type === 'CarbonTemporalShifting' ||
                 r.spec.type === 'CarbonSpatialShifting'
             );
 
             const idle = allRecommendations.filter(r => r.spec.type === 'CarbonIdleResource' && r.status?.action === 'Delete').length;
             const rightsize = allRecommendations.filter(r => r.spec.type === 'CarbonRightSizing' && r.status?.action === 'Patch').length;
+            const horizontal = allRecommendations.filter(r => r.spec.type === 'CarbonHorizontalScaling' && r.status?.action === 'Patch').length;
             const temporal = allRecommendations.filter(r => r.spec.type === 'CarbonTemporalShifting' && r.status?.action === 'Patch').length;
             const spatial = allRecommendations.filter(r => r.spec.type === 'CarbonSpatialShifting' && r.status?.action === 'Patch').length;
 
             document.getElementById('rec-summary-cards').innerHTML = `
                 <div class="card"><div class="card-label">Idle Resources (Delete)</div><div class="card-value red">${idle}</div></div>
-                <div class="card"><div class="card-label">Right-Sizing (Patch)</div><div class="card-value orange">${rightsize}</div></div>
+                <div class="card"><div class="card-label">Right-Sizing / Vertical (Patch)</div><div class="card-value orange">${rightsize}</div></div>
+                <div class="card"><div class="card-label">Horizontal Scaling (Patch)</div><div class="card-value orange">${horizontal}</div></div>
                 <div class="card"><div class="card-label">Temporal Shifting</div><div class="card-value green">${temporal}</div></div>
                 <div class="card"><div class="card-label">Spatial Shifting</div><div class="card-value green">${spatial}</div></div>
                 <div class="card"><div class="card-label">Total Analyzed</div><div class="card-value">${allRecommendations.length}</div></div>
@@ -292,14 +382,23 @@
             const isShiftType = (type === 'TemporalShifting' || type === 'SpatialShifting');
             const isPodWithNoAction = r.spec.targetRef?.kind === 'Pod' && !r.status?.recommendedInfo;
             const isApplied = appliedSet.has(r.metadata.name);
+            const isDraining = drainingNodes.hasOwnProperty(r.metadata.name);
+            const isNodeInfo = (r.spec.type === 'CarbonIdleResource'
+                && r.spec.targetRef?.kind === 'Node'
+                && action !== 'Delete'
+                && !!r.status?.recommendedValue);
 
             let actionCell = '';
-            if (isApplied) {
+            if (isDraining) {
+                actionCell = '<span class="badge badge-progress"><span class="spinner"></span> In progress…</span>';
+            } else if (isApplied) {
                 actionCell = '<span class="badge" style="background:#d4edda;color:#155724;">Applied</span>';
             } else if (isShiftType && hasAction) {
                 actionCell = `<button class="btn-apply" style="background:#27ae60;" onclick='openApplyModal(${JSON.stringify(JSON.stringify(r))})'>Info</button>`;
             } else if (!isShiftType && hasAction) {
                 actionCell = `<button class="btn-apply" onclick='openApplyModal(${JSON.stringify(JSON.stringify(r))})'>Apply</button>`;
+            } else if (isNodeInfo) {
+                actionCell = `<button class="btn-apply" style="background:#27ae60;" onclick='openApplyModal(${JSON.stringify(JSON.stringify(r))})'>Info</button>`;
             } else if (isPodWithNoAction) {
                 actionCell = `<button class="btn-apply" style="background:#888;font-size:11px;" onclick='showPodInfo("${r.spec.targetRef?.name}")'>Info</button>`;
             }
@@ -321,7 +420,9 @@
         currentApplyRec = JSON.parse(recJson);
         const type = currentApplyRec.spec.type;
         const targetRef = currentApplyRec.spec.targetRef;
-        const target = `${targetRef?.kind}/${targetRef?.namespace}/${targetRef?.name}`;
+        const target = targetRef?.namespace
+            ? `${targetRef?.kind}/${targetRef?.namespace}/${targetRef?.name}`
+            : `${targetRef?.kind}/${targetRef?.name}`;
         const patch = currentApplyRec.status?.recommendedInfo || '';
         const isShift = (type === 'CarbonTemporalShifting' || type === 'CarbonSpatialShifting');
 
@@ -416,6 +517,60 @@
                 document.getElementById('modal-patch').textContent = patch;
             }
 
+        } else if (type === 'CarbonIdleResource' && targetRef?.kind === 'Node') {
+            const isActionable = (currentApplyRec.status?.action === 'Delete');
+            document.getElementById('modal-title').textContent = isActionable
+                ? 'Node Consolidation — Drain & Power Off'
+                : 'Node Consolidation — Status';
+            document.getElementById('modal-patch').style.display = 'none';
+            let d = null;
+            try { d = JSON.parse(currentApplyRec.status?.recommendedValue || ''); } catch { d = null; }
+
+            if (d) {
+                const cpu = m => `${m}m`;
+                const mem = b => fmtBytes(b);
+                const pct = (d.headroomFraction * 100).toFixed(0);
+                document.getElementById('modal-status').innerHTML = `
+                    <div class="status-msg status-success" style="margin-top:0;font-size:14px;line-height:1.7;">
+                        <div style="font-size:16px;font-weight:700;margin-bottom:10px;">
+                            ${d.feasible ? 'Draining' : 'Cannot drain'} <strong>${d.candidateNode}</strong>
+                        </div>
+                        <div style="color:#555;margin-bottom:12px;">${d.reason}</div>
+                        <div style="font-size:11px;color:#888;text-transform:uppercase;letter-spacing:0.4px;margin-bottom:6px;">Headroom math (${pct}% reserve)</div>
+                        <table style="width:100%;font-size:13px;border-collapse:collapse;">
+                            <tr><td style="padding:4px 0;color:#666;">Must move off node</td>
+                                <td style="text-align:right;font-weight:600;">${cpu(d.moveCpuMilli)} CPU · ${mem(d.moveMemBytes)}</td></tr>
+                            <tr><td style="padding:4px 0;color:#666;">Survivors (${d.survivorNodes} node${d.survivorNodes===1?'':'s'}) allocatable</td>
+                                <td style="text-align:right;font-weight:600;">${cpu(d.remainingAllocatableCpuMilli)} CPU · ${mem(d.remainingAllocatableMemBytes)}</td></tr>
+                            <tr><td style="padding:4px 0;color:#666;">Already requested on survivors</td>
+                                <td style="text-align:right;font-weight:600;">${cpu(d.remainingRequestedCpuMilli)} CPU · ${mem(d.remainingRequestedMemBytes)}</td></tr>
+                            <tr><td style="padding:4px 0;color:#666;">Usable after ${pct}% headroom</td>
+                                <td style="text-align:right;font-weight:600;">${cpu(d.usableCpuMilli)} CPU · ${mem(d.usableMemBytes)}</td></tr>
+                            <tr style="border-top:1px solid #cfe8d4;">
+                                <td style="padding:6px 0;color:#333;font-weight:700;">Projected after move</td>
+                                <td style="text-align:right;font-weight:700;color:${d.feasible?'#27ae60':'#e74c3c'};">${cpu(d.projectedCpuMilli)} CPU · ${mem(d.projectedMemBytes)}</td></tr>
+                        </table>
+                        ${d.freedNodeWatts > 0 ? `
+                        <div style="margin-top:12px;background:#fff;border-radius:6px;padding:8px;display:inline-block;">
+                            <span style="font-size:11px;color:#888;text-transform:uppercase;">Est. power freed</span>
+                            <span style="font-size:16px;font-weight:700;color:#27ae60;margin-left:8px;">~${d.freedNodeWatts.toFixed(2)} W</span>
+                        </div>` : ''}
+                        ${isActionable ? `<div style="margin-top:10px;font-size:12px;color:#888;">Applying will cordon the node, drain its pods onto the survivors, then delete the underlying VMSS instance (powering the VM off).</div>` : ''}
+                    </div>`;
+                if (isActionable) {
+                    document.getElementById('btn-do-apply').style.display = '';
+                    document.getElementById('btn-do-apply').textContent = 'Drain & Power Off';
+                    document.getElementById('btn-cancel').textContent = 'Cancel';
+                } else {
+                    document.getElementById('btn-do-apply').style.display = 'none';
+                    document.getElementById('btn-cancel').textContent = 'Close';
+                }
+            } else {
+                document.getElementById('modal-patch').style.display = '';
+                try { document.getElementById('modal-patch').textContent = JSON.stringify(JSON.parse(patch), null, 2); }
+                catch { document.getElementById('modal-patch').textContent = patch || 'No patch available'; }
+            }
+
         } else {
             document.getElementById('modal-title').textContent = 'Apply Recommendation';
             document.getElementById('modal-patch').style.display = '';
@@ -427,6 +582,14 @@
         }
 
         document.getElementById('apply-modal').classList.add('show');
+    }
+
+    function fmtBytes(b) {
+        if (b === 0 || b == null) return '0';
+        const units = ['', 'Ki', 'Mi', 'Gi', 'Ti'];
+        let i = 0, v = b;
+        while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+        return (i === 0 ? v : v.toFixed(v < 10 ? 1 : 0)) + units[i];
     }
 
     function closeModal() {
@@ -445,29 +608,58 @@
 
         const target = currentApplyRec.spec.targetRef;
         const action = currentApplyRec.status?.action;
+        const type = currentApplyRec.spec.type;
         const recName = currentApplyRec.metadata.name;
         const recNs = currentApplyRec.metadata.namespace;
 
-        try {
-            const resp = await fetch(`${CRANED_URL}/recommendation/adopt/${recNs}/${recName}`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' }
-            });
-            const data = await resp.json();
+        const isNodeConsolidation = (type === 'CarbonIdleResource' && target?.kind === 'Node');
 
-            if (!data.error) {
-                const actionWord = action === 'Delete' ? 'Deletion' : 'Change';
-                document.getElementById('modal-status').innerHTML = `
-                    <div class="status-msg status-success">${actionWord} of <strong>${target.kind}/${target.name}</strong> in namespace <strong>${target.namespace}</strong> successfully applied.</div>`;
-                btn.textContent = 'Done';
-                btn.onclick = closeModal;
-                appliedSet.add(recName);
-                localStorage.setItem('appliedRecs', JSON.stringify([...appliedSet]));
+        try {
+            if (isNodeConsolidation) {
+                const nodeName = target.name;
+                btn.style.display = 'none';
+                document.getElementById('btn-cancel').textContent = 'Close';
+                const resp = await fetch(`${CRANED_URL}/recommendation/drain-node/${recNs}/${recName}`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' }
+                });
+                let data = {};
+                try { data = await resp.json(); } catch { data = {}; }
+
+                if (data.error) {
+                    document.getElementById('modal-status').innerHTML =
+                        `<div class="status-msg status-error">Failed: ${data.error}</div>`;
+                    btn.style.display = '';
+                    btn.textContent = 'Retry';
+                    btn.disabled = false;
+                    return;
+                }
+
+                drainingNodes[recName] = nodeName;
                 filterRecommendations();
+                pollDrainStatus(nodeName, recName);
+                return;
             } else {
-                document.getElementById('modal-status').innerHTML = `
-                    <div class="status-msg status-error">Failed: ${data.error}</div>`;
-                btn.textContent = 'Retry';
+                const resp = await fetch(`${CRANED_URL}/recommendation/adopt/${recNs}/${recName}`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' }
+                });
+                const data = await resp.json();
+
+                if (!data.error) {
+                    const actionWord = action === 'Delete' ? 'Deletion' : 'Change';
+                    document.getElementById('modal-status').innerHTML = `
+                        <div class="status-msg status-success">${actionWord} of <strong>${target.kind}/${target.name}</strong> in namespace <strong>${target.namespace}</strong> successfully applied.</div>`;
+                    btn.textContent = 'Done';
+                    btn.onclick = closeModal;
+                    appliedSet.add(recName);
+                    localStorage.setItem('appliedRecs', JSON.stringify([...appliedSet]));
+                    filterRecommendations();
+                } else {
+                    document.getElementById('modal-status').innerHTML = `
+                        <div class="status-msg status-error">Failed: ${data.error}</div>`;
+                    btn.textContent = 'Retry';
+                }
             }
         } catch(e) {
             document.getElementById('modal-status').innerHTML = `

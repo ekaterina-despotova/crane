@@ -3,6 +3,17 @@ grafana:
   adminPassword: "crane-grafana"
   service:
     type: ClusterIP
+  resources:
+    requests:
+      cpu: 20m          # was 50m; observed use ~12m (frees request headroom for node-idle drain)
+      memory: 192Mi
+    limits:
+      cpu: 200m
+      memory: 512Mi
+  persistence:
+    enabled: true
+    storageClassName: managed-csi
+    size: 1Gi
   grafana.ini:
     auth.anonymous:
       enabled: true
@@ -21,9 +32,17 @@ prometheus:
     podMonitorSelectorNilUsesHelmValues: false
     serviceMonitorSelector: {}
     podMonitorSelector: {}
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: managed-csi
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 5Gi
     resources:
       requests:
-        cpu: 200m
+        cpu: 50m        # was 200m; observed use ~18m (limit stays 1000m for query/compaction bursts)
         memory: 512Mi
       limits:
         cpu: 1000m
@@ -32,8 +51,35 @@ prometheus:
 nodeExporter:
   enabled: true
 
+prometheus-node-exporter:
+  resources:
+    requests:
+      cpu: 20m
+      memory: 32Mi
+    limits:
+      cpu: 100m
+      memory: 64Mi
+
 kubeStateMetrics:
   enabled: true
+
+kube-state-metrics:
+  resources:
+    requests:
+      cpu: 20m
+      memory: 64Mi
+    limits:
+      cpu: 100m
+      memory: 128Mi
+
+prometheusOperator:
+  resources:
+    requests:
+      cpu: 10m          # was 50m; observed use ~2m
+      memory: 128Mi
+    limits:
+      cpu: 200m
+      memory: 256Mi
 
 alertmanager:
   enabled: false

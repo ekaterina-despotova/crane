@@ -51,11 +51,17 @@ jobs:
             --name ${{ steps.tf_outputs.outputs.cluster_name }} \
             --overwrite-existing
 
+      - name: Shrink AKS metrics-server requests (node-drain headroom)
+        run: |
+          kubectl apply -f deploy/aks/metrics-server-config.yaml
+          kubectl rollout restart -n kube-system deployment metrics-server
+          kubectl rollout status -n kube-system deployment metrics-server --timeout=180s
+
       - name: Checkout AKS application
         uses: actions/checkout@v4
         with:
           repository: ekaterina-despotova/aks-store-demo
-          ref: main
+          ref: feat/cloudDeployment
           token: ${{ secrets.GH_PAT }}
           path: k8s-manifests
 
@@ -64,6 +70,23 @@ jobs:
         run: |
           kubectl create namespace pets --dry-run=client -o yaml | kubectl apply -f -
           kubectl apply -f aks-store-all-in-one.yaml -n pets
+
+      - name: Deploy order-janitor (keeps mongodb order collections bounded)
+        working-directory: k8s-manifests
+        run: kubectl apply -f loadgen/order-janitor.yaml
+
+      - name: Deploy leftover idle workloads (CarbonIdle demo targets)
+        working-directory: k8s-manifests
+        run: kubectl apply -f loadgen/leftover-workloads.yaml
+
+      - name: Deploy Locust load generator
+        working-directory: k8s-manifests
+        run: |
+          kubectl create namespace loadgen --dry-run=client -o yaml | kubectl apply -f -
+          kubectl create configmap locustfile -n loadgen \
+            --from-file=locustfile.py=loadgen/locustfile.py \
+            --dry-run=client -o yaml | kubectl apply -f -
+          kubectl apply -f loadgen/loadgen-deploy.yaml
 
 
       - name: Create monitoring namespace
@@ -114,6 +137,16 @@ jobs:
       - name: Create crane-system namespace
         run: kubectl create namespace crane-system --dry-run=client -o yaml | kubectl apply -f -
 
+      - name: Create Azure SPN secret for VMSS node scale-down
+        run: |
+          kubectl create secret generic az-vmss-credentials \
+            -n crane-system \
+            --from-literal=AZURE_CLIENT_ID='${{ secrets.AZURE_CLIENT_ID }}' \
+            --from-literal=AZURE_CLIENT_SECRET='${{ secrets.AZURE_CLIENT_SECRET }}' \
+            --from-literal=AZURE_TENANT_ID='${{ secrets.AZURE_TENANT_ID }}' \
+            --from-literal=AZURE_SUBSCRIPTION_ID='${{ secrets.AZURE_SUBSCRIPTION_ID }}' \
+            --dry-run=client -o yaml | kubectl apply -f -
+
       - name: Install Crane RBAC
         run: kubectl apply -f deploy/craned/rbac.yaml
 
@@ -137,6 +170,9 @@ jobs:
       - name: Apply CarbonRightSizing rule
         run: kubectl apply -f examples/analytics/carbon-rightsize-rule.yaml
 
+      - name: Apply CarbonHorizontalScaling rule
+        run: kubectl apply -f examples/analytics/carbon-horizontalscale-rule.yaml
+
       - name: Apply CarbonTemporalShifting rule
         run: kubectl apply -f examples/analytics/carbon-loadshift-rule.yaml
 
@@ -148,8 +184,13 @@ jobs:
 
       - name: Create Carbon Dashboard ConfigMap
         run: |
+          ZONE=$(grep -A1 'name: ELECTRICITY_MAPS_ZONE' deploy/crane/craned-deploy.yaml \
+                  | grep 'value:' | head -1 | sed -E 's/.*value:\s*"?([A-Za-z0-9_-]+)"?.*/\1/')
+          ZONE=${ZONE:-SE}
+          echo "Injecting dashboard DEPLOY_ZONE=$ZONE"
+          sed "s/__DEPLOY_ZONE__/${ZONE}/g" deploy/crane/carbon-dashboard/index.html > /tmp/carbon-dashboard.html
           kubectl create configmap crane-carbon-dashboard -n crane-system \
-            --from-file=index.html=deploy/crane/carbon-dashboard/index.html \
+            --from-file=index.html=/tmp/carbon-dashboard.html \
             --dry-run=client -o yaml | kubectl apply -f -
 
       - name: RBAC for cluster registration
@@ -174,7 +215,7 @@ jobs:
       - name: Create Kepler Grafana dashboard
         run: |
           kubectl exec -n crane-system deploy/crane-dashboard -- \
-            wget -qO- --post-data='{"dashboard":{"title":"Kepler Carbon Emissions","uid":"kepler-carbon","panels":[{"id":1,"title":"Energy per Pod (Watts)","type":"timeseries","gridPos":{"h":8,"w":24,"x":0,"y":0},"targets":[{"expr":"sum by (pod_name, container_namespace) (rate(kepler_container_package_joules_total{mode=\"dynamic\"}[5m]))","legendFormat":"{{container_namespace}}/{{pod_name}}"}],"datasource":{"type":"prometheus","uid":"prometheus"}},{"id":5,"title":"Energy per Container (Watts)","type":"timeseries","gridPos":{"h":8,"w":24,"x":0,"y":8},"targets":[{"expr":"rate(kepler_container_package_joules_total{mode=\"dynamic\"}[5m])","legendFormat":"{{container_namespace}}/{{pod_name}}/{{container_name}}"}],"datasource":{"type":"prometheus","uid":"prometheus"}},{"id":2,"title":"Total Cluster Energy (Watts)","type":"timeseries","gridPos":{"h":8,"w":12,"x":0,"y":16},"targets":[{"expr":"sum(rate(kepler_container_package_joules_total{mode=\"dynamic\"}[5m]))","legendFormat":"Total Cluster Watts"}],"datasource":{"type":"prometheus","uid":"prometheus"}},{"id":3,"title":"Energy per Namespace (Watts)","type":"piechart","gridPos":{"h":8,"w":12,"x":12,"y":16},"targets":[{"expr":"sum by (container_namespace) (rate(kepler_container_package_joules_total{mode=\"dynamic\"}[5m]))","legendFormat":"{{container_namespace}}"}],"datasource":{"type":"prometheus","uid":"prometheus"}},{"id":4,"title":"Node Energy (Watts)","type":"timeseries","gridPos":{"h":8,"w":24,"x":0,"y":24},"targets":[{"expr":"sum by (instance) (rate(kepler_node_package_joules_total{mode=\"dynamic\"}[5m]))","legendFormat":"{{instance}}"}],"datasource":{"type":"prometheus","uid":"prometheus"}}],"time":{"from":"now-1h","to":"now"},"refresh":"30s"},"overwrite":true}' \
+            wget -qO- --post-data='{"dashboard":{"title":"Kepler Carbon Emissions","uid":"kepler-carbon","panels":[{"id":6,"title":"Energy per Namespace over Time (Watts)","type":"timeseries","gridPos":{"h":9,"w":24,"x":0,"y":0},"targets":[{"expr":"sum by (container_namespace) (rate(kepler_container_package_joules_total{mode=\"dynamic\"}[5m]))","legendFormat":"{{container_namespace}}"}],"datasource":{"type":"prometheus","uid":"prometheus"}},{"id":2,"title":"Total Cluster Energy (Watts)","type":"timeseries","gridPos":{"h":8,"w":12,"x":0,"y":9},"targets":[{"expr":"sum(rate(kepler_container_package_joules_total{mode=\"dynamic\"}[5m]))","legendFormat":"Total Cluster Watts"}],"datasource":{"type":"prometheus","uid":"prometheus"}},{"id":3,"title":"Energy per Namespace (Share)","type":"piechart","gridPos":{"h":8,"w":12,"x":12,"y":9},"targets":[{"expr":"sum by (container_namespace) (rate(kepler_container_package_joules_total{mode=\"dynamic\"}[5m]))","legendFormat":"{{container_namespace}}"}],"datasource":{"type":"prometheus","uid":"prometheus"}},{"id":4,"title":"Node Energy (Watts)","type":"timeseries","gridPos":{"h":8,"w":24,"x":0,"y":17},"targets":[{"expr":"sum by (instance) (rate(kepler_node_package_joules_total{mode=\"dynamic\"}[5m]))","legendFormat":"{{instance}}"}],"datasource":{"type":"prometheus","uid":"prometheus"}}],"time":{"from":"now-1h","to":"now"},"refresh":"30s"},"overwrite":true}' \
             --header='Content-Type: application/json' \
             --header='Authorization: Basic YWRtaW46Y3JhbmUtZ3JhZmFuYQ==' \
             http://prometheus-grafana.monitoring/grafana/api/dashboards/db || true
@@ -195,3 +236,41 @@ jobs:
           kubectl get recommendationrules
           echo ""
           echo "=== Deployment complete ==="
+
+      - name: Show access links (Locust + Crane dashboard)
+        run: |
+          get_ip() {
+            local ns=$1 svc=$2
+            for i in $(seq 1 36); do
+              ip=$(kubectl get svc "$svc" -n "$ns" \
+                    -o jsonpath='{.status.loadBalancer.ingress[0].ip}' 2>/dev/null)
+              if [ -n "$ip" ]; then echo "$ip"; return 0; fi
+              sleep 5
+            done
+            echo ""   # timed out
+          }
+
+          CRANE_IP=$(get_ip crane-system crane-dashboard)
+          LOCUST_IP=$(get_ip loadgen locust-web)
+
+          echo ""
+          echo "========================================================"
+          echo "  ACCESS LINKS"
+          echo "========================================================"
+          if [ -n "$CRANE_IP" ]; then
+            echo "  Crane Carbon Dashboard : http://${CRANE_IP}/carbon/"
+          else
+            echo "  Crane Carbon Dashboard : (external IP not ready yet — check: kubectl get svc crane-dashboard -n crane-system)"
+          fi
+          if [ -n "$LOCUST_IP" ]; then
+            echo "  Locust Load Generator  : http://${LOCUST_IP}:8089"
+          else
+            echo "  Locust Load Generator  : (external IP not ready yet — check: kubectl get svc locust-web -n loadgen)"
+          fi
+          echo "========================================================"
+          {
+            echo "### Access links"
+            echo ""
+            if [ -n "$CRANE_IP" ]; then echo "- **Crane Carbon Dashboard**: http://${CRANE_IP}/carbon/"; fi
+            if [ -n "$LOCUST_IP" ]; then echo "- **Locust Load Generator**: http://${LOCUST_IP}:8089"; fi
+          } >> "$GITHUB_STEP_SUMMARY"

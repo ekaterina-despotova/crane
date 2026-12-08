@@ -20,7 +20,7 @@ type PatchResource struct {
 }
 
 type PatchResourceSpec struct {
-	Template PatchResourcePodTemplateSpec `json:"template"`
+	Template *PatchResourcePodTemplateSpec `json:"template,omitempty"`
 }
 
 type PatchResourcePodTemplateSpec struct {
@@ -48,13 +48,27 @@ func (r *CarbonRightSizingRecommender) Recommend(ctx *framework.RecommendationCo
 	var oldContainers []corev1.Container
 	var descriptions []string
 
-	for _, c := range ctx.PodTemplate.Spec.Containers {
-		effRatio := r.getEfficiencyForPod(efficiencyList)
+	intensityList := ctx.InputValue(keyContainerIntensity)
 
-		if effRatio >= r.energyEfficiencyTarget {
-			klog.Infof("%s: container %s efficiency %.4f >= target %.4f, skipping",
+	for _, c := range ctx.PodTemplate.Spec.Containers {
+		intensity, haveIntensity := r.intensityForContainer(intensityList, c.Name)
+		if haveIntensity {
+			if intensity < r.energyIntensityTarget {
+				klog.Infof("%s: container %s intensity %.3f W/core < target %.3f, skipping",
+					r.Name(), c.Name, intensity, r.energyIntensityTarget)
+				continue
+			}
+			klog.Infof("%s: container %s intensity %.3f W/core >= target %.3f, right-sizing candidate",
+				r.Name(), c.Name, intensity, r.energyIntensityTarget)
+		} else {
+			effRatio := r.getEfficiencyForPod(efficiencyList)
+			if effRatio >= r.energyEfficiencyTarget {
+				klog.Infof("%s: container %s no intensity data; pod efficiency %.4f >= target %.4f, skipping",
+					r.Name(), c.Name, effRatio, r.energyEfficiencyTarget)
+				continue
+			}
+			klog.Infof("%s: container %s no intensity data; falling back to pod efficiency %.4f < target %.4f",
 				r.Name(), c.Name, effRatio, r.energyEfficiencyTarget)
-			continue
 		}
 
 		recCPU := r.computePercentile(cpuUsageList, r.cpuPercentile)
@@ -66,8 +80,22 @@ func (r *CarbonRightSizingRecommender) Recommend(ctx *framework.RecommendationCo
 			continue
 		}
 
-		cpuQuantity := resource.NewMilliQuantity(int64(math.Ceil(recCPU*1000)), resource.DecimalSI)
-		memQuantity := resource.NewQuantity(int64(math.Ceil(recMem)), resource.BinarySI)
+		recCPUms := int64(math.Ceil(recCPU * 1000))
+		recMemBytes := int64(math.Ceil(recMem))
+
+		if recCPUms < r.minCPUMillicores {
+			klog.Infof("%s: container %s recommended CPU %dm below floor %dm, clamping",
+				r.Name(), c.Name, recCPUms, r.minCPUMillicores)
+			recCPUms = r.minCPUMillicores
+		}
+		if recMemBytes < r.minMemoryBytes {
+			klog.Infof("%s: container %s recommended memory %d bytes below floor %d bytes, clamping",
+				r.Name(), c.Name, recMemBytes, r.minMemoryBytes)
+			recMemBytes = r.minMemoryBytes
+		}
+
+		cpuQuantity := resource.NewMilliQuantity(recCPUms, resource.DecimalSI)
+		memQuantity := resource.NewQuantity(recMemBytes, resource.BinarySI)
 
 		cpuLimit, memLimit := r.adjustLimits(c, cpuQuantity, memQuantity)
 
@@ -106,13 +134,17 @@ func (r *CarbonRightSizingRecommender) Recommend(ctx *framework.RecommendationCo
 			c.Name,
 			c.Resources.Requests.Cpu().String(), cpuQuantity.String(),
 			c.Resources.Requests.Memory().String(), memQuantity.String())
+		if haveIntensity {
+			desc += fmt.Sprintf(" (energy intensity %.3f W/core >= %.3f target)",
+				intensity, r.energyIntensityTarget)
+		}
 		descriptions = append(descriptions, desc)
 		klog.Infof("%s: %s", r.Name(), desc)
 	}
 
 	if len(newContainers) == 0 {
 		ctx.Recommendation.Status.Action = "None"
-		ctx.Recommendation.Status.Description = "No containers require right-sizing"
+		ctx.Recommendation.Status.Description = "No vertical right-sizing needed: container resources already fit the load"
 		return nil
 	}
 
@@ -120,14 +152,18 @@ func (r *CarbonRightSizingRecommender) Recommend(ctx *framework.RecommendationCo
 	ctx.Recommendation.Status.Description = strings.Join(descriptions, "; ")
 
 	var newPatch PatchResource
-	newPatch.Spec.Template.Spec.Containers = newContainers
+	newPatch.Spec.Template = &PatchResourcePodTemplateSpec{
+		Spec: PatchResourcePodSpec{Containers: newContainers},
+	}
 	newPatchBytes, err := json.Marshal(newPatch)
 	if err != nil {
 		return fmt.Errorf("failed to encode recommended manifest: %v", err)
 	}
 
 	var oldPatch PatchResource
-	oldPatch.Spec.Template.Spec.Containers = oldContainers
+	oldPatch.Spec.Template = &PatchResourcePodTemplateSpec{
+		Spec: PatchResourcePodSpec{Containers: oldContainers},
+	}
 	oldPatchBytes, err := json.Marshal(oldPatch)
 	if err != nil {
 		return fmt.Errorf("failed to encode current manifest: %v", err)
@@ -137,6 +173,20 @@ func (r *CarbonRightSizingRecommender) Recommend(ctx *framework.RecommendationCo
 	ctx.Recommendation.Status.CurrentInfo = string(oldPatchBytes)
 
 	return nil
+}
+
+func (r *CarbonRightSizingRecommender) intensityForContainer(intensityList []*common.TimeSeries, container string) (float64, bool) {
+	for _, ts := range intensityList {
+		name := getLabel(ts, "container")
+		if name != container {
+			continue
+		}
+		if len(ts.Samples) == 0 {
+			return 0, false
+		}
+		return ts.Samples[0].Value, true
+	}
+	return 0, false
 }
 
 func (r *CarbonRightSizingRecommender) getEfficiencyForPod(efficiencyList []*common.TimeSeries) float64 {

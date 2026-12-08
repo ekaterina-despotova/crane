@@ -28,45 +28,49 @@ func (r *CarbonIdleResourceRecommender) Recommend(ctx *framework.RecommendationC
 }
 
 func (r *CarbonIdleResourceRecommender) recommendWorkload(ctx *framework.RecommendationContext) error {
-	podWattsList := ctx.InputValue(keyPodCPUWatts)
-	if len(podWattsList) == 0 {
-		return fmt.Errorf("no pod energy data available for idle classification")
+	if reason := r.protectedReason(ctx); reason != "" {
+		ctx.Recommendation.Status.Action = "None"
+		ctx.Recommendation.Status.Description = fmt.Sprintf(
+			"Workload %s/%s is protected from idle shutdown: %s",
+			ctx.Recommendation.Spec.TargetRef.Namespace,
+			ctx.Recommendation.Spec.TargetRef.Name, reason)
+		return nil
+	}
+
+	cpuCoresList := ctx.InputValue(keyPodCPUCores)
+	netBytesList := ctx.InputValue(keyPodNetBytes)
+	if len(cpuCoresList) == 0 {
+		return fmt.Errorf("no CPU activity data available for idle classification")
 	}
 
 	var idleDescriptions []string
 
-	for _, ts := range podWattsList {
-		podName := labelValue(ts, "pod_name", common.LabelNamePodName)
-		podNS := labelValue(ts, "container_namespace", "")
+	for _, ts := range cpuCoresList {
+		podName := labelValue(ts, "pod", "")
 		if podName == "" {
 			continue
 		}
-		avgPower := avgSamples(ts.Samples)
-		cpuUtil := r.cpuUtilForPod(podName, ctx)
+		avgCores := avgSamples(ts.Samples)
+		avgNet := r.netForPod(podName, netBytesList)
 
-		if avgPower < r.minEnergyWatts && cpuUtil < r.cpuUsageThreshold {
-			desc := fmt.Sprintf("Pod %s/%s idle: avg power %.4fW < %.4fW, CPU util %.2f%% < %.2f%%",
-				podNS, podName, avgPower, r.minEnergyWatts, cpuUtil*100, r.cpuUsageThreshold*100)
+		idleFrac := fractionBelow(ts.Samples, r.cpuCoresThreshold)
+
+		cpuIdle := avgCores < r.cpuCoresThreshold
+		netIdle := avgNet < r.netBytesThreshold
+
+		if cpuIdle && netIdle && idleFrac >= r.sustainedIdleFraction {
+			avgPower := r.avgPowerForPod(podName, ctx.InputValue(keyPodCPUWatts))
+			desc := fmt.Sprintf("Pod %s idle: CPU %.4f cores < %.4f, network %.0f B/s < %.0f B/s, idle for %.0f%% of window (>= %.0f%%); reclaimable power %.3fW",
+				podName, avgCores, r.cpuCoresThreshold, avgNet, r.netBytesThreshold,
+				idleFrac*100, r.sustainedIdleFraction*100, avgPower)
 			idleDescriptions = append(idleDescriptions, desc)
 			klog.Infof("%s: %s", r.Name(), desc)
-		}
-	}
-
-	containerWattsList := ctx.InputValue(keyContainerCPUWatts)
-	for _, ts := range containerWattsList {
-		podName := labelValue(ts, "pod_name", common.LabelNamePodName)
-		podNS := labelValue(ts, "container_namespace", "")
-		cName := labelValue(ts, "container_name", common.LabelNameContainerName)
-		if podName == "" || cName == "" {
-			continue
-		}
-		avgPower := avgSamples(ts.Samples)
-		cpuUtil := r.cpuUtilForPod(podName, ctx)
-
-		if avgPower < r.minEnergyWatts && cpuUtil < r.cpuUsageThreshold {
-			desc := fmt.Sprintf("Container %s/%s/%s idle: avg power %.4fW < %.4fW, CPU util %.2f%% < %.2f%%",
-				podNS, podName, cName, avgPower, r.minEnergyWatts, cpuUtil*100, r.cpuUsageThreshold*100)
-			idleDescriptions = append(idleDescriptions, desc)
+		} else if cpuIdle && netIdle {
+			klog.Infof("%s: Pod %s idle on average but only %.0f%% of window (< %.0f%% required) — not flagged",
+				r.Name(), podName, idleFrac*100, r.sustainedIdleFraction*100)
+		} else {
+			klog.V(4).Infof("%s: Pod %s active (cpu=%.4f cores, net=%.0f B/s) — not idle",
+				r.Name(), podName, avgCores, avgNet)
 		}
 	}
 
@@ -81,10 +85,46 @@ func (r *CarbonIdleResourceRecommender) recommendWorkload(ctx *framework.Recomme
 }
 
 func (r *CarbonIdleResourceRecommender) recommendNode(ctx *framework.RecommendationContext) error {
-	podWattsList := ctx.InputValue(keyPodCPUWatts)
-	if len(podWattsList) == 0 {
-		return fmt.Errorf("no pod energy data available for node %s", ctx.Recommendation.Spec.TargetRef.Name)
+	if r.enableConsolidation {
+		decision, err := r.evaluateConsolidation(ctx)
+		if err != nil {
+			klog.Warningf("%s: consolidation analysis failed for node %s: %v — falling back to idle check",
+				r.Name(), ctx.Recommendation.Spec.TargetRef.Name, err)
+		} else {
+			if infoBytes, mErr := json.Marshal(decision); mErr == nil {
+				ctx.Recommendation.Status.RecommendedValue = string(infoBytes)
+			}
+
+			if decision.Feasible && decision.IsBestCandidate {
+				ctx.Recommendation.Status.Action = "Delete"
+				ctx.Recommendation.Status.Description = decision.Reason
+				if decision.FreedNodeWatts > 0 {
+					ctx.Recommendation.Status.Description += fmt.Sprintf(
+						"; freeing this node reclaims ~%.2fW of measured node power", decision.FreedNodeWatts)
+				}
+				klog.Infof("%s: node %s is the recommended consolidation target: %s",
+					r.Name(), ctx.Recommendation.Spec.TargetRef.Name, decision.Reason)
+				return nil
+			}
+
+			ctx.Recommendation.Status.Action = "None"
+			ctx.Recommendation.Status.Description = decision.Reason
+			if decision.Feasible {
+				klog.Infof("%s: node %s is drainable but not the best candidate (better: %s)",
+					r.Name(), ctx.Recommendation.Spec.TargetRef.Name, decision.BetterCandidate)
+			} else {
+				klog.Infof("%s: node %s not a consolidation candidate: %s",
+					r.Name(), ctx.Recommendation.Spec.TargetRef.Name, decision.Reason)
+			}
+			return nil
+		}
 	}
+
+	cpuCoresList := ctx.InputValue(keyPodCPUCores)
+	if len(cpuCoresList) == 0 {
+		return fmt.Errorf("no CPU activity data available for node %s", ctx.Recommendation.Spec.TargetRef.Name)
+	}
+	netBytesList := ctx.InputValue(keyPodNetBytes)
 
 	daemonSetPods := make(map[string]bool)
 	for i := range ctx.Pods {
@@ -95,14 +135,15 @@ func (r *CarbonIdleResourceRecommender) recommendNode(ctx *framework.Recommendat
 
 	var activePods []string
 	var idleCount int
-	for _, ts := range podWattsList {
-		podName := labelValue(ts, "pod_name", common.LabelNamePodName)
+	for _, ts := range cpuCoresList {
+		podName := labelValue(ts, "pod", "")
 		if podName == "" || daemonSetPods[podName] {
 			continue
 		}
-		avgPower := avgSamples(ts.Samples)
-		cpuUtil := r.cpuUtilForPod(podName, ctx)
-		if avgPower >= r.minEnergyWatts || cpuUtil >= r.cpuUsageThreshold {
+		avgCores := avgSamples(ts.Samples)
+		avgNet := r.netForPod(podName, netBytesList)
+		idleFrac := fractionBelow(ts.Samples, r.cpuCoresThreshold)
+		if avgCores >= r.cpuCoresThreshold || avgNet >= r.netBytesThreshold || idleFrac < r.sustainedIdleFraction {
 			activePods = append(activePods, podName)
 		} else {
 			idleCount++
@@ -116,8 +157,8 @@ func (r *CarbonIdleResourceRecommender) recommendNode(ctx *framework.Recommendat
 
 	ctx.Recommendation.Status.Action = "Delete"
 	ctx.Recommendation.Status.Description = fmt.Sprintf(
-		"Node %s idle: all %d non-DaemonSet pod(s) are energy-idle (< %.4fW, CPU < %.2f%%)",
-		ctx.Recommendation.Spec.TargetRef.Name, idleCount, r.minEnergyWatts, r.cpuUsageThreshold*100)
+		"Node %s idle: all %d non-DaemonSet pod(s) are idle (CPU < %.4f cores, network < %.0f B/s)",
+		ctx.Recommendation.Spec.TargetRef.Name, idleCount, r.cpuCoresThreshold, r.netBytesThreshold)
 	return nil
 }
 
@@ -174,6 +215,15 @@ func (r *CarbonIdleResourceRecommender) cpuUtilForPod(podName string, ctx *frame
 	return r.cpuUsageThreshold 
 }
 
+func (r *CarbonIdleResourceRecommender) netForPod(podName string, netList []*common.TimeSeries) float64 {
+	for _, ts := range netList {
+		if labelValue(ts, "pod", "") == podName {
+			return avgSamples(ts.Samples)
+		}
+	}
+	return 0
+}
+
 func avgSamples(samples []common.Sample) float64 {
 	if len(samples) == 0 {
 		return 0
@@ -183,6 +233,40 @@ func avgSamples(samples []common.Sample) float64 {
 		sum += s.Value
 	}
 	return sum / float64(len(samples))
+}
+
+func fractionBelow(samples []common.Sample, threshold float64) float64 {
+	if len(samples) == 0 {
+		return 0
+	}
+	var below int
+	for _, s := range samples {
+		if s.Value < threshold {
+			below++
+		}
+	}
+	return float64(below) / float64(len(samples))
+}
+
+func (r *CarbonIdleResourceRecommender) protectedReason(ctx *framework.RecommendationContext) string {
+	ns := ctx.Recommendation.Spec.TargetRef.Namespace
+	for _, p := range r.protectedNamespaces {
+		if p == ns {
+			return fmt.Sprintf("namespace %q is in the protected list", ns)
+		}
+	}
+
+	if r.protectedLabel != "" {
+		if v, ok := ctx.Object.GetLabels()[r.protectedLabel]; ok && v == "true" {
+			return fmt.Sprintf("workload carries protected label %q", r.protectedLabel)
+		}
+		for i := range ctx.Pods {
+			if v, ok := ctx.Pods[i].Labels[r.protectedLabel]; ok && v == "true" {
+				return fmt.Sprintf("pod %s carries protected label %q", ctx.Pods[i].Name, r.protectedLabel)
+			}
+		}
+	}
+	return ""
 }
 
 type PatchReplicas struct {
