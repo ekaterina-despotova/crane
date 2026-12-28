@@ -1,128 +1,140 @@
-# Crane: Cloud Resource Analytics and Economics
+# Extended Crane
 
-[![Go Report Card](https://goreportcard.com/badge/github.com/gocrane/crane)](https://goreportcard.com/report/github.com/gocrane/crane)
-[![GoDoc](https://godoc.org/github.com/gocrane/crane?status.svg)](https://godoc.org/github.com/gocrane/crane)
-[![License](https://img.shields.io/github/license/gocrane/crane)](https://www.apache.org/licenses/LICENSE-2.0.html)
-![GoVersion](https://img.shields.io/github/go-mod/go-version/gocrane/crane)
+This repository is an extension of [Crane](README_base_crane.md) (FinOps for Kubernetes). It adds carbon-aware recommenders that use Kepler energy metrics and the Electricity Maps API:
 
-<div align="center">
+- CarbonIdleResource
+- CarbonRightSizing
+- CarbonHorizontalScaling
+- CarbonTemporalShifting
+- CarbonSpatialShifting
 
-<img alt="Crane logo" height="100" src="docs/images/crane.svg" title="Crane" width="200"/>
+A GitHub Actions workflow deploys everything to Azure. This guide explains how to set it up.
 
-</div>
+## 1. Fork the repository first 
 
----
+**You must fork this repository before doing anything else: [ExtendedCrane](https://github.com/ekaterina-despotova/crane)**. The workflows run with your own GitHub Actions and read your own repository secrets. You cannot add secrets to, or run workflows in, a repository you do not own.
 
-## What is Crane
+1. Click **Fork** at the top right of this repository on GitHub.
+2. In your fork, open the **Actions** tab and click **I understand my workflows, go ahead and enable them**. GitHub disables workflows on new forks by default.
+3. Do all the following steps in your fork.
 
-> English | [中文](README_zh.md)
+## 2. What gets deployed
 
-Crane is a FinOps Platform for Cloud Resource Analytics and Economics in Kubernetes clusters. The goal is not only help user to manage cloud cost easier but also ensure the quality of applications.
+The workflow `.github/workflows/deploy-carbon-stack.yml` ("Deploy Carbon Optimization Stack") does the following, in order:
 
-<div align="center">
+1. Creates an AKS cluster with Terraform (`terraform/deploy-kubernetes-cluster`). The resource group is `demoCarbonrg`, the cluster is `demo-carbon-aks`, the region is `swedencentral`, and the cluster has 3 `Standard_B2s_v2` nodes.
+2. Deploys the demo application (AKS Store Demo, namespace `pets`), idle demo workloads and a Locust load generator (namespace `loadgen`).
+3. Installs `kube-prometheus-stack` (namespace `monitoring`) and Kepler (namespace `kepler`) with Helm.
+4. Installs the Crane CRDs, RBAC and `craned` with the carbon recommenders (namespace `crane-system`).
+5. Applies the five carbon `RecommendationRule` examples from `examples/analytics/`.
+6. Deploys the Crane dashboard and the carbon dashboard.
+7. Prints the public URLs of the Crane Carbon Dashboard (`http://<ip>/carbon/`) and Locust (`http://<ip>:8089`) in the job log and the run summary.
 
-<img alt="fcs logo" height="200" src="docs/images/Crane-FinOps-Certified-Solution.png" title="FinOps Certified Solution" width="200"/>
+The workflow `.github/workflows/cleanup-infra.yml` ("Cleanup infrastructure") destroys the cluster and the resource group.
 
-</div>
+## 3. Prerequisites
 
-Crane is a [FinOps Certified Solution](https://www.finops.org/certifications/finops-certified-solution/) project of the [FinOps Foundation](https://www.finops.org/).
+- An Azure subscription where you can create resources and a service principal.
+- [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) installed locally, to create the service principal and the Terraform state storage.
+- An [Electricity Maps](https://www.electricitymaps.com/) account and API key.
+- A GitHub account with a fork of this repository.
 
-**How to start a Cost-Saving journey on Crane?**
+### Create the Terraform state storage
 
-1. **Understanding**: Cost insight for cloud assets and kubernetes resources(Deployments, StatefulSets).
-2. **Analytics**: Periodically analytics the states in cluster and provide optimization recommendations.
-3. **Optimization**: Rich set of functionalities to operate and reduce your cost.
+Terraform stores its state in an Azure Storage account. The backend is configured in `terraform/deploy-kubernetes-cluster/providers.tf` and currently points to resources that belong to the repository author:
 
-https://user-images.githubusercontent.com/35299017/186680122-d7756b47-06be-44cb-8553-1957eaa3ed45.mp4
+| Setting | Current value |
+|---|---|
+| Resource group | `terrytfStateRG` |
+| Storage account | `terrytfstatestorageacc` |
+| Container | `terrytfstatecontainer` |
+| State key | `akstfstate.tfstate` |
 
-**Live Demo** for Crane Dashboard: http://dashboard.gocrane.io/
+You cannot use these values. Storage account names are globally unique, and these resources are in a different subscription. Create your own resource group, storage account and container in your subscription:
 
-## Main Features
+```bash
+az group create --name <state-rg> --location swedencentral
+az storage account create --name <unique-storage-account> --resource-group <state-rg> --sku Standard_LRS
+az storage container create --name <container> --account-name <unique-storage-account> --auth-mode login
+```
 
-<img alt="Crane Overview" height="330" src="docs/images/crane-overview.png" width="900"/>
+Then edit the `backend "azurerm"` block in `providers.tf` to use your names, and commit the change to your fork:
 
-**Cost Visualization and Optimization Evaluation**
+```hcl
+backend "azurerm" {
+  resource_group_name  = "<state-rg>"
+  storage_account_name = "<unique-storage-account>"
+  container_name       = "<container>"
+  key                  = "akstfstate.tfstate"
+}
+```
 
-- Provides a collection of exporters which collect cloud resource pricing and billing data and ship to your monitoring system like Prometheus.
-- Multi-dimensional cost insight, optimization evaluates are supported. Support Multi-cloud Pricing through `Cloud Provider`。
+### Create the service principal
 
-**Recommendation Framework**
+```bash
+az login
+az ad sp create-for-rbac \
+  --name "extended-crane-gh" \
+  --role Contributor \
+  --scopes /subscriptions/<SUBSCRIPTION_ID>
+```
 
-Provide a pluggable framework for analytics and give recommendation for cloud resources, support out-of-box recommenders: Workload Resources/Replicas, Idle Resources. [learn more](https://gocrane.io/docs/tutorials/recommendation/).
+The command prints a JSON object. Use its values for the secrets below:
 
-**Prediction-driven Horizontal Autoscaling**
-
-EffectiveHorizontalPodAutoscaler supports prediction-driven autoscaling. With this capability, user can forecast the incoming peak flow and scale up their application ahead, also user can know when the peak flow will end and scale down their application gracefully. [learn more](https://gocrane.io/docs/tutorials/using-effective-hpa-to-scaling-with-effectiveness/).
-
-**Load-Aware Scheduling**
-
-Provide a simple but efficient scheduler that schedule pods based on actual node utilization data，and filters out those nodes with high load to balance the cluster. [learn more](https://gocrane.io/docs/tutorials/scheduling-pods-based-on-actual-node-load/).
-
-**Colocation with Enhanced QOS**
-
-QOS-related capabilities ensure the running stability of Pods on Kubernetes. It has the ability of interference detection and active avoidance under the condition of multi-dimensional metrics, and supports reasonable operation and custom metrics access; it has the ability to oversell elastic resources enhanced by the prediction algorithm, reuse and limit the idle resources in the cluster; it has the enhanced bypass cpuset Management capabilities, improve resource utilization efficiency while binding cores. [learn more](docs/tutorials/using-qos-ensurance.md).
-
-## Architecture
-
-The overall architecture of Crane is shown as below:
-
-<img alt="Crane Overview" height="550" src="docs/images/crane-arch.png"/>
-
-**Craned** 
-
-Craned is the core component which manage the lifecycle of CRDs and APIs. It's deployed by a `Deployment` which consists of two container: 
-- Craned: Operators for management CRDs, WebApi for Dashboard, Predictors that provide query TimeSeries API.
-- Dashboard: Web component that built from TDesign's Starter, provide an easy-to-use UI for crane users.
-
-**Fadvisor**
-
-Fadvisor provides a collection of exporters which collect cloud resource pricing and billing data and ship to your monitoring system like Prometheus. Fadvisor support Multi-Cloud Pricing API by `Cloud Provider`. 
-
-**Metric Adapter**
-
-Metric Adapter implements a `Custom Metric Apiserver`. Metric Adapter consume Crane CRDs and provide HPA Metrics by `Custom/External Metric API`.
-
-**Crane Agent**
-
-Crane Agent is a `DaemonSet` that runs in each node.
-
-## Getting Started
-
-- [Introduction](https://gocrane.io/docs/getting-started/introduction/)
-- [Quick Start](https://gocrane.io/docs/getting-started/installation/quick-start/)
-- [Tutorials](https://gocrane.io/docs/tutorials/)
-
-## Documentation
-
-Full documentation is available on the [Crane website](https://gocrane.io).
-
-## Community
-
-- Slack(English): [https://gocrane.slack.com](https://join.slack.com/t/gocrane/shared_invite/zt-1rirt4xgk-N1ckyMW4acbPLWA8AemhxA)
-
-- Wechat Group (Chinese): 
-
-<img alt="Wechat" src="https://github.com/gocrane/crane/assets/6251116/50997b45-187f-4e31-91e2-d679ea2b4bd0" title="Wechat" width="200"/>
-<img alt="Wechat" src="docs/images/wechat.jpeg" title="Wechat" width="200"/>
-Add it and Reply "Crane"，Robot will add you in Wechat group.
+| JSON field | Secret |
+|---|---|
+| `appId` | `AZURE_CLIENT_ID` |
+| `password` | `AZURE_CLIENT_SECRET` |
+| `tenant` | `AZURE_TENANT_ID` |
 
 
-- Bi-weekly Community Call(APAC, Chinese)
-  - [Meeting Link](https://meeting.tencent.com/dm/ri7x8wCCEUut)
-  - [Meeting Notes](https://doc.weixin.qq.com/doc/w3_AHMAlwa_AFU7PT58rVhTFKXV0maR6?scode=AJEAIQdfAAo0gvbrCIAHMAlwa_AFU)
-  - [Video Records](https://www.wolai.com/33xC4HB1JXCCH1x8umfioS)
+Crane also uses this service principal inside the cluster (secret `az-vmss-credentials`) to scale down VMSS nodes, so `Contributor` on the subscription is required.
 
-## RoadMap
+## 4. Add the GitHub secrets
 
-Please see [this document](./docs/roadmaps/roadmap-2022.md) to learn more.
+In your fork, go to **Settings → Secrets and variables → Actions → New repository secret**. Create the following six secrets. The names are case-sensitive and must match exactly.
 
-## Contributing
+| Secret name | What to store |
+|---|---|
+| `AZURE_CLIENT_ID` | Application (client) ID of the service principal (`appId` from the command above). |
+| `AZURE_CLIENT_SECRET` | Client secret of the service principal (`password` from the command above). |
+| `AZURE_TENANT_ID` | Azure AD tenant ID (`tenant` from the command above). |
+| `AZURE_SUBSCRIPTION_ID` | ID of the Azure subscription to deploy into. Find it with `az account show --query id -o tsv`. |
+| `ELM_API_KEY` | Your Electricity Maps API key. It is stored in the cluster as the Kubernetes secret `electricity-maps-secret` (key `api-key`) and is used by the carbon recommenders. |
+| `GH_PAT` | A GitHub personal access token, used to check out the public demo application manifests. See below. |
 
-Contributors are welcomed to join Crane project. Please check [CONTRIBUTING](./CONTRIBUTING.md) about how to contribute to this project.
+### About `GH_PAT`
 
-For how to start develop for Crane, you can check [developer's documentation](./docs/developer-guide.md).
+The workflow checks out the demo application manifests from the public repository `ekaterina-despotova/aks-store-demo` (branch `feat/cloudDeployment`). You do not need to fork it. The workflow still reads the `GH_PAT` secret for this step, so create it:
 
-## Code of Conduct
+1. Go to **GitHub → Settings → Developer settings → Personal access tokens** and create a token. Because the repository is public, the token needs no special permissions.
+2. Store the token value as `GH_PAT`.
 
-Crane adopts [CNCF Code of Conduct](https://github.com/cncf/foundation/blob/master/code-of-conduct.md).
+## 5. Optional configuration
 
+- **Region:** the default is `swedencentral` (`terraform/deploy-kubernetes-cluster/variables.tf`).
+- **Electricity zone:** the carbon recommenders use the Electricity Maps zone `SE` (`ELECTRICITY_MAPS_ZONE` in `deploy/crane/craned-deploy.yaml`). Change it to the zone that matches your region. The dashboard reads the same value.
+- **Craned image:** the deployment uses the public image `ekaterinadespotova/crane-kepler:carbon-recommenders-v27` from Docker Hub (set in `deploy/crane/craned-deploy.yaml`). It can be pulled without credentials, so you do not need to build or change anything.
+
+## 6. Deploy
+
+1. In your fork, open the **Actions** tab.
+2. Select **Deploy Carbon Optimization Stack**.
+3. Click **Run workflow**, choose the main branch, and confirm.
+4. Wait for the run to finish. This takes a while because the cluster, Prometheus and Kepler have to start.
+5. Open the run summary or the last step ("Show access links"). It lists:
+   - Crane Carbon Dashboard: `http://<ip>/carbon/`
+   - Locust Load Generator: `http://<ip>:8089`
+
+Start the load in Locust to generate traffic. After some time, the recommendation rules produce carbon-aware recommendations, which are visible in the dashboard. You can also check them with `kubectl get recommendations` after running `az aks get-credentials --resource-group demoCarbonrg --name demo-carbon-aks`.
+
+## 7. Clean up
+
+The AKS cluster costs money while it runs. When you are done:
+
+1. Open **Actions → Cleanup infrastructure**.
+2. Click **Run workflow**.
+
+The workflow runs `terraform destroy` (with retries) and removes the cluster and its resource group. The Terraform state storage account is not removed. Delete it yourself if you no longer need it.
+
+For documentation of the base Crane project, see [README_base_crane.md](README_base_crane.md).
