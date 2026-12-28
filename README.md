@@ -1,4 +1,4 @@
-# Extended Crane: Carbon-Aware Optimization on Azure
+# Extended Crane
 
 This repository is an extension of [Crane](README_base_crane.md) (FinOps for Kubernetes). It adds carbon-aware recommenders that use Kepler energy metrics and the Electricity Maps API:
 
