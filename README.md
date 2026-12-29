@@ -8,7 +8,15 @@ This repository is an extension of [Crane](README_base_crane.md) (FinOps for Kub
 - CarbonTemporalShifting
 - CarbonSpatialShifting
 
-A GitHub Actions workflow deploys everything to Azure. This guide explains how to set it up.
+There are two ways to deploy the stack:
+
+| | Option A: Azure (GitHub Actions) | Option B: local k3s (`deploy-stack.sh`) |
+|---|---|---|
+| Target | New AKS cluster created with Terraform | Existing local k3s cluster |
+| Needs | Azure subscription, fork, GitHub secrets | `kubectl`, `helm`, a k3s cluster |
+| Kepler power source | Estimator model | RAPL hardware counters |
+| Used for | Cloud experiments | Workstation experiments |
+| Described in | Sections 1 to 6 and 8 | Section 7 |
 
 ## 1. Fork the repository first 
 
@@ -128,7 +136,53 @@ The workflow checks out the demo application manifests from the public repositor
 
 Start the load in Locust to generate traffic. After some time, the recommendation rules produce carbon-aware recommendations, which are visible in the dashboard. You can also check them with `kubectl get recommendations` after running `az aks get-credentials --resource-group demoCarbonrg --name demo-carbon-aks`.
 
-## 7. Clean up
+## 7. Alternative: deploy on a local k3s cluster with `deploy-stack.sh`
+
+The script `deploy-stack.sh` in the submission root (the folder that contains `crane/`, `aks-store-demo/` and `loadgen/`) deploys the same stack to a local k3s cluster with `kubectl` and `helm`. It needs no Azure subscription, fork or GitHub secrets. The experiment runners in `eval_scripts/` call it and `teardown-stack.sh` for each workstation run.
+
+### Prerequisites
+- A running k3s cluster, with `kubectl` pointing to it (the experiment runners expect the context `local-k3s`).
+- `helm`, `bash` and internet access to pull the pinned Helm charts (`kube-prometheus-stack` 93.1.0 and `kepler` 0.6.2). Charts are cached in `helm-charts/` next to the script.
+- A node that exposes RAPL counters (Kepler reads them for the power metrics).
+
+### Directory layout
+The scripts use the folders next to them, so keep this structure:
+```
+deploy-stack.sh, teardown-stack.sh            extended Crane
+deploy-stack-base.sh, teardown-stack-base.sh  base Crane v0.10.0
+crane/            this repository
+aks-store-demo/   demo app
+loadgen/          Locust and idle-workload manifests (copy of aks-store-demo/loadgen)
+crane_base/crane/ unmodified Crane v0.10.0 (base scripts only)
+eval_scripts/     experiment runners
+```
+
+### Run
+```bash
+./deploy-stack.sh
+```
+Run it from the submission root. To use live carbon intensity data, pass your Electricity Maps API key: `ELM_API_KEY=<your-key> ./deploy-stack.sh`. Without a key the stack still deploys. The zone is set by `ELM_ZONE` at the top of the script (default `BG`).
+
+The script then:
+1. Deploys the demo app (`pets`), idle workloads and Locust (`loadgen`).
+2. Installs `kube-prometheus-stack` (`monitoring`) and Kepler (`kepler`).
+3. Installs the Crane CRDs, RBAC, the Electricity Maps secret and `craned` (`crane-system`), using the `*-local.yaml` manifests.
+4. Applies the five carbon `RecommendationRule` examples.
+5. Deploys the dashboards, registers the cluster in craned and creates a Kepler Grafana dashboard.
+6. Prints the pod status of all namespaces.
+
+### Access
+The dashboard runs on NodePort 30090, the store front on 30080 and the store admin on 30081. To access the dasboard use the IP of your own node, for example `http://<node-ip>:30090/carbon/`.
+
+### Remove
+```bash
+./teardown-stack.sh        # asks for confirmation; add --yes to skip
+```
+This deletes the namespaces `crane-system`, `kepler`, `monitoring`, `pets` and `loadgen`, plus the cluster-wide Crane resources.
+
+The base Crane stack uses `deploy-stack-base.sh` and `teardown-stack-base.sh` in the same way. To run the full evaluation protocol, see `eval_scripts/README.md`.
+
+## 8. Clean up (Azure)
 
 The AKS cluster costs money while it runs. When you are done:
 
